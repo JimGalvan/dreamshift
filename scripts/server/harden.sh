@@ -56,11 +56,6 @@ MESH_SOCK=/run/taskdesk-mesh/tailscaled.sock
 mesh_node_ip4() { have tailscale && [ -S "$MESH_SOCK" ] && tailscale --socket="$MESH_SOCK" ip -4 2>/dev/null | head -1; }
 mesh_ssh_served() { have tailscale && [ -S "$MESH_SOCK" ] && [ -n "$(tailscale --socket="$MESH_SOCK" serve status --json 2>/dev/null | jq -r '.TCP["22"].TCPForward // empty' 2>/dev/null)" ]; }
 sshd_listening() { have ss && ss -Hltn 'sport = :22' 2>/dev/null | awk '{print $4}' | grep -Eq '^(0\.0\.0\.0|\*|\[::\]|127\.0\.0\.1|\[::1\]):22$'; }
-# Without the matches ufw's rules use (limit, LOG, hl), `ufw enable` drops replies on open connections and the server hangs.
-# ufw's own check is stricter (it also fails without IPv6 or the recent match), so it runs only while ufw's rules are not
-# loaded yet: they load all at once, and this rule among them keeps replies on open connections flowing.
-ufw_rules_loaded() { have iptables && iptables -C ufw-before-input -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null; }
-ufw_supported() { ufw_rules_loaded || run /usr/share/ufw/check-requirements -f </dev/null >/dev/null 2>&1; }
 has_ssh_keys() {
   local uid home shell
   while IFS=: read -r _ _ uid _ _ home shell; do
@@ -76,7 +71,7 @@ has_ssh_keys() {
 mesh_up() { [ "$(head -1 /etc/taskdesk/network 2>/dev/null)" = mesh ] || grep -q '^TASKDESK_MESH_CONTROL=' /etc/taskdesk/env 2>/dev/null; }
 mesh_way_in() { mesh_up; }
 
-# Use the requested state for the rules. Save it only after the firewall succeeds.
+# The mode decides the rules; the marker changes only once the firewall worked.
 locked_down() {
   case "$MODE" in
     lockdown) return 0 ;;
@@ -135,6 +130,75 @@ ssh_already_locked_down() {
 }
 
 # ---- ufw ------------------------------------------------------------------------------------------------------------
+# Without the kernel features its rules use, `ufw enable` drops replies on open connections and the server hangs. ufw's own
+# check-requirements also wants IPv6 and the recent match, which these rules don't need, so harden.sh tries them itself.
+UFW_PROBE_CHAIN=taskdesk-ufw-probe
+
+ufw_rules_loaded() {
+  iptables -w -C ufw-before-input -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT >/dev/null 2>&1
+}
+
+# The same condition as in ufw-init, which skips its IPv6 rules otherwise.
+ufw_loads_ipv6_rules() {
+  grep -Eq "^IPV6=[\"']?(yes|YES)" /etc/default/ufw 2>/dev/null && ip6tables -w -L INPUT -n >/dev/null 2>&1
+}
+
+remove_probe_chain() {
+  local iptables_command="$1"
+  "$iptables_command" -w -F "$UFW_PROBE_CHAIN" >/dev/null 2>&1 || true
+  "$iptables_command" -w -X "$UFW_PROBE_CHAIN" >/dev/null 2>&1 || true
+}
+
+# Adds each rule to a chain nothing jumps to, so no traffic ever meets them.
+kernel_accepts_rules() {
+  local iptables_command="$1"
+  shift
+  local rule accepted=1
+
+  remove_probe_chain "$iptables_command" # left by an interrupted run
+  "$iptables_command" -w -N "$UFW_PROBE_CHAIN" >/dev/null 2>&1 || return 1
+
+  for rule in "$@"; do
+    # shellcheck disable=SC2086 # the rule's words are separate arguments
+    if ! "$iptables_command" -w -A "$UFW_PROBE_CHAIN" $rule >/dev/null 2>&1; then
+      accepted=0
+      break
+    fi
+  done
+
+  remove_probe_chain "$iptables_command"
+  [ "$accepted" = 1 ]
+}
+
+# One rule per feature in /usr/share/ufw/iptables/*.rules and ufw's logging rules.
+kernel_supports_ufw() {
+  local shared_rules=(
+    "-m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT"
+    "-m conntrack --ctstate INVALID -j DROP"
+    "-m conntrack --ctstate NEW -j ACCEPT"
+    "-m limit --limit 3/min --limit-burst 10 -j RETURN"
+    "-p udp --sport 67 --dport 68 -j ACCEPT"
+    "-j LOG --log-prefix ufw-probe"
+    "-j REJECT"
+  )
+  local ipv4_rules=(
+    "-m addrtype --dst-type LOCAL -j RETURN"
+    "-p icmp --icmp-type echo-request -j ACCEPT"
+  )
+  local ipv6_rules=(
+    "-m rt --rt-type 0 -j DROP"
+    "-p icmpv6 --icmpv6-type router-solicitation -m hl --hl-eq 255 -j ACCEPT"
+  )
+
+  kernel_accepts_rules iptables "${shared_rules[@]}" "${ipv4_rules[@]}" || return 1
+
+  if ufw_loads_ipv6_rules; then
+    kernel_accepts_rules ip6tables "${shared_rules[@]}" "${ipv6_rules[@]}" || return 1
+  fi
+}
+
+ufw_supported() { ufw_rules_loaded || dry || kernel_supports_ufw; }
+
 skip_firewall() {
   local reason="$1"
   if [ "$MODE" != apply ]; then
@@ -155,7 +219,7 @@ firewall() {
   fi
 
   if ! ufw_supported; then
-    skip_firewall "ufw requirements check failed (/usr/share/ufw/check-requirements -f)"
+    skip_firewall "this kernel lacks iptables features that ufw's rules need"
     return 0
   fi
 

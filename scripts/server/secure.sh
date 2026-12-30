@@ -77,7 +77,7 @@ network() {
   else echo none; fi
 }
 LOCKED_FILE="${TASKDESK_LOCKED_FILE:-/etc/taskdesk/harden/locked-down}"
-# The marker alone is not enough: with ufw off, public SSH is open whatever the marker says.
+# With ufw off, public SSH is open whatever the marker says.
 locked() { [ -f "$LOCKED_FILE" ] && ufw_active; }
 
 ssh_state() {
