@@ -57,7 +57,10 @@ mesh_node_ip4() { have tailscale && [ -S "$MESH_SOCK" ] && tailscale --socket="$
 mesh_ssh_served() { have tailscale && [ -S "$MESH_SOCK" ] && [ -n "$(tailscale --socket="$MESH_SOCK" serve status --json 2>/dev/null | jq -r '.TCP["22"].TCPForward // empty' 2>/dev/null)" ]; }
 sshd_listening() { have ss && ss -Hltn 'sport = :22' 2>/dev/null | awk '{print $4}' | grep -Eq '^(0\.0\.0\.0|\*|\[::\]|127\.0\.0\.1|\[::1\]):22$'; }
 # Without the matches ufw's rules use (limit, LOG, hl), `ufw enable` drops replies on open connections and the server hangs.
-ufw_supported() { run /usr/share/ufw/check-requirements -f </dev/null >/dev/null 2>&1; }
+# ufw's own check is stricter (it also fails without IPv6 or the recent match), so it runs only while ufw's rules are not
+# loaded yet: they load all at once, and this rule among them keeps replies on open connections flowing.
+ufw_rules_loaded() { have iptables && iptables -C ufw-before-input -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null; }
+ufw_supported() { ufw_rules_loaded || run /usr/share/ufw/check-requirements -f </dev/null >/dev/null 2>&1; }
 has_ssh_keys() {
   local uid home shell
   while IFS=: read -r _ _ uid _ _ home shell; do

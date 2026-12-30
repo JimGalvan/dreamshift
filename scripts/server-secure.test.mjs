@@ -528,25 +528,81 @@ test('harden.sh skips unsupported ufw on apply but requires it to change SSH acc
   assert.equal(undo.status, 0, undo.output);
   assert.equal(undo.locked, false);
   assert.ok(undo.ufwCalls.some((command) => command.startsWith('allow 22/tcp ')));
-
-  const ufwSupported = shellFunction(hardenSource, 'ufw_supported');
-  assert.match(ufwSupported, /check-requirements -f <\/dev\/null/);
 });
 
-test('secure.sh apply reports UFW and fail2ban independently', { skip: noBash }, async () => {
+test('harden.sh ufw_supported: ufw\'s own check runs only while ufw\'s rules are not loaded', { skip: noBash }, async () => {
+  const { spawnSync } = await import('node:child_process');
+
+  const hardenSource = fs.readFileSync(new URL('./server/harden.sh', import.meta.url), 'utf8');
+  const libPath = fileURLToPath(new URL('./server/lib.sh', import.meta.url));
+  const establishedRuleCheck = '-C ufw-before-input -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT';
+
+  /**
+   * Runs harden.sh's ufw_supported with a fake iptables and a stubbed `run` standing in for ufw's own check.
+   * @param {{ rulesLoaded: boolean, checkPasses: boolean }} options
+   * @returns {{ supported: boolean, checkRan: boolean }}
+   */
+  function ufwSupported({ rulesLoaded, checkPasses }) {
+    const fakeBinDir = fs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), 'td-ufw-supported-'));
+    const checkLog = nodePath.join(fakeBinDir, 'check-requirements.log');
+
+    try {
+      const iptablesBody = rulesLoaded ? `[ "$*" = '${establishedRuleCheck}' ]` : 'exit 1';
+      fs.writeFileSync(nodePath.join(fakeBinDir, 'iptables'), `#!/bin/sh\n${iptablesBody}\n`, { mode: EXECUTABLE_MODE });
+
+      const script = [
+        '. "$1"',
+        `run() { echo "$*" >> '${checkLog}'; ${checkPasses}; }`,
+        shellFunction(hardenSource, 'ufw_rules_loaded'),
+        shellFunction(hardenSource, 'ufw_supported'),
+        'ufw_supported',
+      ].join('\n');
+
+      const result = spawnSync('bash', ['--norc', '-c', script, 'harden.sh', libPath], {
+        env: {
+          PATH: `${fakeBinDir}:/usr/bin:/bin`,
+        },
+        encoding: 'utf8',
+      });
+
+      return {
+        supported: result.status === 0,
+        checkRan: fs.existsSync(checkLog),
+      };
+    } finally {
+      fs.rmSync(fakeBinDir, { recursive: true, force: true });
+    }
+  }
+
+  const rulesLoaded = ufwSupported({ rulesLoaded: true, checkPasses: false });
+  const checkPasses = ufwSupported({ rulesLoaded: false, checkPasses: true });
+  const checkFails = ufwSupported({ rulesLoaded: false, checkPasses: false });
+
+  assert.deepEqual(rulesLoaded, { supported: true, checkRan: false });
+  assert.deepEqual(checkPasses, { supported: true, checkRan: true });
+  assert.deepEqual(checkFails, { supported: false, checkRan: true });
+
+  const ufwSupportedSource = shellFunction(hardenSource, 'ufw_supported');
+  assert.match(ufwSupportedSource, /check-requirements -f <\/dev\/null/);
+});
+
+test('secure.sh apply reports UFW, fail2ban and closed SSH only as they are', { skip: noBash }, async () => {
   const { execFileSync } = await import('node:child_process');
 
   /**
-   * @param {{ firewall: boolean, fail2ban: boolean }} services
-   * @returns {{ firewall: boolean, fail2ban: boolean, message: string }}
+   * @param {{ firewall: boolean, fail2ban: boolean, lockedMarker?: boolean }} services
+   * @returns {{ firewall: boolean, fail2ban: boolean, ssh: string, message: string }}
    */
-  function applyWithServices({ firewall, fail2ban }) {
+  function applyWithServices({ firewall, fail2ban, lockedMarker = false }) {
     const ufwStatus = firewall ? 'active' : 'inactive';
     const fail2banStatus = fail2ban ? 'echo active' : 'echo inactive; exit 3';
     const scriptsDir = scriptsCopy('td-secure-ufw-');
     const copyRoot = nodePath.resolve(scriptsDir, '..', '..');
 
     try {
+      const lockedFile = nodePath.join(scriptsDir, 'locked-down');
+      if (lockedMarker) fs.writeFileSync(lockedFile, '');
+
       const fakeCommands = {
         'harden.sh': 'exit 0',
         id: 'echo 0',
@@ -568,7 +624,7 @@ test('secure.sh apply reports UFW and fail2ban independently', { skip: noBash },
         env: {
           ...process.env,
           TASKDESK_SECURITY_DIR: scriptsDir,
-          TASKDESK_LOCKED_FILE: nodePath.join(scriptsDir, 'locked-down'),
+          TASKDESK_LOCKED_FILE: lockedFile,
         },
         stdio: 'ignore',
       });
@@ -597,4 +653,14 @@ test('secure.sh apply reports UFW and fail2ban independently', { skip: noBash },
     assert.ok(status.message.startsWith(firewallMessage), status.message);
     assert.ok(status.message.endsWith(`SSH public (${fail2banMessage})`), status.message);
   }
+
+  // The marker says SSH was closed, but only a running ufw keeps it closed.
+  const closedByUfw = applyWithServices({ firewall: true, fail2ban: false, lockedMarker: true });
+  const markerWithoutUfw = applyWithServices({ firewall: false, fail2ban: false, lockedMarker: true });
+
+  assert.equal(closedByUfw.ssh, 'private');
+  assert.ok(closedByUfw.message.endsWith('public SSH closed'), closedByUfw.message);
+
+  assert.equal(markerWithoutUfw.ssh, 'public');
+  assert.ok(markerWithoutUfw.message.endsWith('SSH public (fail2ban off)'), markerWithoutUfw.message);
 });
