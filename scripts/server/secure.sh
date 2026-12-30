@@ -93,6 +93,15 @@ keys_only() {
   [ "$(sshd -T -C user=root,host=localhost,addr=127.0.0.1,laddr=127.0.0.1,lport=22 2>/dev/null | sed -n 's/^passwordauthentication //p')" = no ]
 }
 ufw_active() { have ufw && LC_ALL=C ufw status 2>/dev/null | grep -q '^Status: active'; }
+
+fail2ban_state() {
+  if [ "$(systemctl is-active fail2ban 2>/dev/null)" = active ]; then
+    echo "fail2ban on"
+  else
+    echo "fail2ban off"
+  fi
+}
+
 hardened() { [ -f "$STATE_DIR/hardened" ] && echo 1 || echo 0; }
 revert_at() { cat "$STATE_DIR/revert-at" 2>/dev/null || echo 0; }
 
@@ -176,9 +185,9 @@ case "$ACTION" in
     ok "$out"
     ;;
   undo)
-    disarm_revert
     open_again || fail "opening public SSH again failed: it may still be closed (journalctl -u taskdesk-security)"
-    out="$(status "done" "Public SSH is open again (keys only, fail2ban)")"
+    disarm_revert
+    out="$(status "done" "Public SSH is open again ($(fail2ban_state))")"
     ok "$out"
     ;;
   confirm)
@@ -237,13 +246,13 @@ case "$ACTION" in
             fi
           fi
           ;;
-        *) msg="$msg; SSH stays public with keys only and fail2ban: the Dreamshift network is not set up on this server" ;;
+        *) msg="$msg; SSH stays public ($(fail2ban_state)): the Dreamshift network is not set up on this server" ;;
       esac
     elif locked; then
       if [ "$(network)" = mesh ]; then msg="$msg; SSH only over the Dreamshift network"
       else msg="$msg; public SSH closed"; fi
     else
-      msg="$msg; SSH public with fail2ban"
+      msg="$msg; SSH public ($(fail2ban_state))"
     fi
     out="$(status "done" "$msg")"
     ok "$msg"

@@ -331,6 +331,15 @@ test('secure.sh --from-request: the person-only words only where the agents cann
     const hand = run('undo', { byHand: true });
     assert.equal(hand.code, 0);
     assert.match(hand.harden, /--undo-lockdown/);
+
+    // A failed manual undo must leave the automatic recovery attempt armed.
+    fs.writeFileSync(path.join(dir, 'harden.sh'), '#!/bin/sh\nexit 1\n');
+    const revertAt = Date.now() + 60_000;
+    fs.writeFileSync(path.join(dir, 'revert-at'), String(revertAt));
+    const failedUndo = run('undo', { byHand: true });
+    assert.equal(failedUndo.code, 1);
+    assert.equal(failedUndo.st.state, 'failed');
+    assert.equal(failedUndo.st.revertAt, revertAt);
   } finally {
     fs.rmSync(nodePath.resolve(dir, '..', '..'), { recursive: true, force: true });
   }
@@ -408,50 +417,74 @@ test('the server\'s own Dreamshift network node is named so, not "tailscaled" al
 });
 
 // A kernel without the iptables matches ufw's rules use (limit, LOG, hl): turning ufw on would cut every open connection.
-test('harden.sh firewall(): ufw untouched when the kernel cannot run it', { skip: noBash }, async () => {
+test('harden.sh skips unsupported ufw on apply but requires it to change SSH access', { skip: noBash }, async () => {
   const { spawnSync } = await import('node:child_process');
 
   const hardenSource = fs.readFileSync(new URL('./server/harden.sh', import.meta.url), 'utf8');
   const libPath = fileURLToPath(new URL('./server/lib.sh', import.meta.url));
 
+  const firewallStart = hardenSource.indexOf('# ---- ufw');
+  const applyStart = hardenSource.indexOf('# ---- apply');
+  assert.ok(firewallStart > 0);
+  assert.ok(applyStart > firewallStart);
+  const firewallAndSshCommands = hardenSource.substring(firewallStart, applyStart);
+
   /**
-   * Runs harden.sh's firewall() with ufw_supported stubbed and a fake ufw that logs its arguments.
-   * @param {{ kernelSupportsUfw: boolean }} options
-   * @returns {{ output: string, ufwCalls: string[] }}
+   * @param {{ mode?: 'apply' | 'lockdown' | 'undo', kernelSupportsUfw: boolean, firewallEnabled?: boolean }} options
+   * @returns {{ status: number | null, output: string, ufwCalls: string[], locked: boolean }}
    */
-  function runFirewall({ kernelSupportsUfw }) {
+  function runFirewall({ mode = 'apply', kernelSupportsUfw, firewallEnabled = true }) {
     const fakeBinDir = fs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), 'td-ufw-kernel-'));
     const ufwCallsLog = nodePath.join(fakeBinDir, 'ufw-calls.log');
+    const lockedFile = nodePath.join(fakeBinDir, 'locked-down');
 
     try {
       fs.writeFileSync(nodePath.join(fakeBinDir, 'ufw'), `#!/bin/sh\necho "$*" >> '${ufwCallsLog}'\n`, { mode: EXECUTABLE_MODE });
       fs.writeFileSync(nodePath.join(fakeBinDir, 'iptables'), '#!/bin/sh\n', { mode: EXECUTABLE_MODE });
 
-      const ufwSupportedResult = kernelSupportsUfw ? 'true' : 'false';
+      if (mode === 'undo') fs.writeFileSync(lockedFile, '');
+
+      // Exercise the real lockdown and undo branches, with a working private SSH route.
       const script = [
-        `. '${libPath}'`,
-        `ufw_supported() { ${ufwSupportedResult}; }`,
+        'set -euo pipefail',
+        '. "$1"',
+        'STATE="$PWD"',
+        'LOCKED="$STATE/locked-down"',
+        shellFunction(hardenSource, 'locked_down'),
+        `ufw_supported() { ${kernelSupportsUfw}; }`,
         'mesh_up() { return 1; }',
-        'locked_down() { return 1; }',
-        shellFunction(hardenSource, 'firewall'),
-        'FAIL2BAN=0 firewall',
+        'mesh_way_in() { return 0; }',
+        'mesh_node_ip4() { echo 100.64.0.2; }',
+        'mesh_ssh_served() { return 0; }',
+        'sshd_listening() { return 0; }',
+        'has_ssh_keys() { return 0; }',
+        firewallAndSshCommands,
+        'firewall',
       ].join('\n');
 
-      const result = spawnSync('bash', ['--norc', '-c', script], {
+      const result = spawnSync('bash', ['--norc', '-c', script, 'harden.sh', libPath], {
+        cwd: fakeBinDir,
         env: {
           PATH: `${fakeBinDir}:/usr/bin:/bin`,
+          MODE: mode,
+          FIREWALL: firewallEnabled ? '1' : '0',
+          FAIL2BAN: '0',
           SKIP_SYSTEMD: '1',
         },
         encoding: 'utf8',
       });
-      assert.equal(result.status, 0, result.stderr);
 
       let ufwCalls = [];
       if (fs.existsSync(ufwCallsLog)) {
         ufwCalls = fs.readFileSync(ufwCallsLog, 'utf8').trim().split('\n');
       }
 
-      return { output: result.stdout, ufwCalls };
+      return {
+        status: result.status,
+        output: result.stdout + result.stderr,
+        ufwCalls,
+        locked: fs.existsSync(lockedFile),
+      };
     } finally {
       fs.rmSync(fakeBinDir, { recursive: true, force: true });
     }
@@ -460,24 +493,56 @@ test('harden.sh firewall(): ufw untouched when the kernel cannot run it', { skip
   const unsupportedKernel = runFirewall({ kernelSupportsUfw: false });
   const supportedKernel = runFirewall({ kernelSupportsUfw: true });
 
+  assert.equal(unsupportedKernel.status, 0, unsupportedKernel.output);
   assert.deepEqual(unsupportedKernel.ufwCalls, []);
   assert.match(unsupportedKernel.output, /firewall skipped/);
 
+  assert.equal(supportedKernel.status, 0, supportedKernel.output);
   assert.ok(supportedKernel.ufwCalls.includes('--force enable'));
+
+  const skippedFirewalls = [
+    { kernelSupportsUfw: false },
+    { kernelSupportsUfw: true, firewallEnabled: false },
+  ];
+  for (const options of skippedFirewalls) {
+    const lockdown = runFirewall({ mode: 'lockdown', ...options });
+    const undo = runFirewall({ mode: 'undo', ...options });
+
+    assert.equal(lockdown.status, 1, lockdown.output);
+    assert.match(lockdown.output, /Cannot change public SSH access/);
+    assert.equal(lockdown.locked, false);
+    assert.deepEqual(lockdown.ufwCalls, []);
+
+    assert.equal(undo.status, 1, undo.output);
+    assert.match(undo.output, /Cannot change public SSH access/);
+    assert.equal(undo.locked, true);
+    assert.deepEqual(undo.ufwCalls, []);
+  }
+
+  const lockdown = runFirewall({ mode: 'lockdown', kernelSupportsUfw: true });
+  assert.equal(lockdown.status, 0, lockdown.output);
+  assert.equal(lockdown.locked, true);
+  assert.ok(lockdown.ufwCalls.includes('delete allow 22/tcp'));
+
+  const undo = runFirewall({ mode: 'undo', kernelSupportsUfw: true });
+  assert.equal(undo.status, 0, undo.output);
+  assert.equal(undo.locked, false);
+  assert.ok(undo.ufwCalls.some((command) => command.startsWith('allow 22/tcp ')));
 
   const ufwSupported = shellFunction(hardenSource, 'ufw_supported');
   assert.match(ufwSupported, /check-requirements -f <\/dev\/null/);
 });
 
-test('secure.sh apply: the app is told "Firewall on" only while ufw is active', { skip: noBash }, async () => {
+test('secure.sh apply reports UFW and fail2ban independently', { skip: noBash }, async () => {
   const { execFileSync } = await import('node:child_process');
 
   /**
-   * Runs `secure.sh apply` with fake system commands; the fake ufw reports the given status.
-   * @param {'active' | 'inactive'} ufwStatus
-   * @returns {{ firewall: boolean, message: string }} the status.json that secure.sh writes for the app
+   * @param {{ firewall: boolean, fail2ban: boolean }} services
+   * @returns {{ firewall: boolean, fail2ban: boolean, message: string }}
    */
-  function applyWithUfwStatus(ufwStatus) {
+  function applyWithServices({ firewall, fail2ban }) {
+    const ufwStatus = firewall ? 'active' : 'inactive';
+    const fail2banStatus = fail2ban ? 'echo active' : 'echo inactive; exit 3';
     const scriptsDir = scriptsCopy('td-secure-ufw-');
     const copyRoot = nodePath.resolve(scriptsDir, '..', '..');
 
@@ -488,6 +553,7 @@ test('secure.sh apply: the app is told "Firewall on" only while ufw is active', 
         sshd: 'echo passwordauthentication no',
         ss: 'echo LISTEN',
         ufw: `echo "Status: ${ufwStatus}"`,
+        systemctl: `[ "$*" = "is-active fail2ban" ] || exit 1\n${fail2banStatus}`,
         tailscale: 'exit 1',
       };
       for (const commandName of Object.keys(fakeCommands)) {
@@ -502,6 +568,7 @@ test('secure.sh apply: the app is told "Firewall on" only while ufw is active', 
         env: {
           ...process.env,
           TASKDESK_SECURITY_DIR: scriptsDir,
+          TASKDESK_LOCKED_FILE: nodePath.join(scriptsDir, 'locked-down'),
         },
         stdio: 'ignore',
       });
@@ -513,12 +580,21 @@ test('secure.sh apply: the app is told "Firewall on" only while ufw is active', 
     }
   }
 
-  const withUfwActive = applyWithUfwStatus('active');
-  const withUfwInactive = applyWithUfwStatus('inactive');
+  const cases = [
+    { firewall: true, fail2ban: true },
+    { firewall: true, fail2ban: false },
+    { firewall: false, fail2ban: true },
+    { firewall: false, fail2ban: false },
+  ];
 
-  assert.equal(withUfwActive.firewall, true);
-  assert.match(withUfwActive.message, /^Firewall on/);
+  for (const services of cases) {
+    const status = applyWithServices(services);
+    const firewallMessage = services.firewall ? 'Firewall on' : 'Firewall off';
+    const fail2banMessage = services.fail2ban ? 'fail2ban on' : 'fail2ban off';
 
-  assert.equal(withUfwInactive.firewall, false);
-  assert.match(withUfwInactive.message, /^Firewall off/);
+    assert.equal(status.firewall, services.firewall);
+    assert.equal(status.fail2ban, services.fail2ban);
+    assert.ok(status.message.startsWith(firewallMessage), status.message);
+    assert.ok(status.message.endsWith(`SSH public (${fail2banMessage})`), status.message);
+  }
 });

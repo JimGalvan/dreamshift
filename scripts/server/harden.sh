@@ -57,7 +57,7 @@ mesh_node_ip4() { have tailscale && [ -S "$MESH_SOCK" ] && tailscale --socket="$
 mesh_ssh_served() { have tailscale && [ -S "$MESH_SOCK" ] && [ -n "$(tailscale --socket="$MESH_SOCK" serve status --json 2>/dev/null | jq -r '.TCP["22"].TCPForward // empty' 2>/dev/null)" ]; }
 sshd_listening() { have ss && ss -Hltn 'sport = :22' 2>/dev/null | awk '{print $4}' | grep -Eq '^(0\.0\.0\.0|\*|\[::\]|127\.0\.0\.1|\[::1\]):22$'; }
 # Without the matches ufw's rules use (limit, LOG, hl), `ufw enable` drops replies on open connections and the server hangs.
-ufw_supported() { /usr/share/ufw/check-requirements -f </dev/null >/dev/null 2>&1; }
+ufw_supported() { run /usr/share/ufw/check-requirements -f </dev/null >/dev/null 2>&1; }
 has_ssh_keys() {
   local uid home shell
   while IFS=: read -r _ _ uid _ _ home shell; do
@@ -72,7 +72,16 @@ has_ssh_keys() {
 # for anything else changes nothing here.
 mesh_up() { [ "$(head -1 /etc/taskdesk/network 2>/dev/null)" = mesh ] || grep -q '^TASKDESK_MESH_CONTROL=' /etc/taskdesk/env 2>/dev/null; }
 mesh_way_in() { mesh_up; }
-locked_down() { [ -f "$LOCKED" ] || [ "${ALREADY_LOCKED:-0}" = 1 ]; }
+
+# Use the requested state for the rules. Save it only after the firewall succeeds.
+locked_down() {
+  case "$MODE" in
+    lockdown) return 0 ;;
+    undo) return 1 ;;
+    apply) [ -f "$LOCKED" ] || [ "${ALREADY_LOCKED:-0}" = 1 ] ;;
+  esac
+}
+
 # Public 22/tcp was already closed before harden.sh ran (ufw active, incoming denied by default, no public 22 allow)
 # and a private SSH way in works (the Dreamshift network's SSH forward, or an existing private ufw allow rule covering 22):
 # keep 22/tcp closed on apply instead of reopening it to the internet.
@@ -123,10 +132,30 @@ ssh_already_locked_down() {
 }
 
 # ---- ufw ------------------------------------------------------------------------------------------------------------
+skip_firewall() {
+  local reason="$1"
+  if [ "$MODE" != apply ]; then
+    die "Cannot change public SSH access: $reason"
+  fi
+  warn "firewall skipped: $reason"
+}
+
 firewall() {
-  [ "${FIREWALL:-1}" = 1 ] || { warn "firewall skipped (FIREWALL=0)"; return 0; }
-  have ufw || { [ -n "${_APT_UPDATED:-}" ] || run "$APT_UPDATE"; apt_install ufw; }
-  dry || ufw_supported || { warn "firewall skipped: this kernel lacks iptables features ufw needs (/usr/share/ufw/check-requirements -f)"; return 0; }
+  if [ "${FIREWALL:-1}" != 1 ]; then
+    skip_firewall "FIREWALL=0"
+    return 0
+  fi
+
+  if ! have ufw; then
+    [ -n "${_APT_UPDATED:-}" ] || run "$APT_UPDATE"
+    apt_install ufw
+  fi
+
+  if ! ufw_supported; then
+    skip_firewall "ufw requirements check failed (/usr/share/ufw/check-requirements -f)"
+    return 0
+  fi
+
   run ufw --force default deny incoming >/dev/null
   run ufw --force default allow outgoing >/dev/null
   run ufw --force default deny routed >/dev/null
@@ -186,8 +215,8 @@ EOF
 # ---- lockdown -------------------------------------------------------------------------------------------------------
 if [ "$MODE" = undo ]; then
   step "Open public SSH again"
-  run rm -f "$LOCKED"
   firewall
+  run rm -f "$LOCKED"
   exit 0
 fi
 
@@ -208,8 +237,8 @@ if [ "$MODE" = lockdown ]; then
     esac
   fi
   run install -d -m 0700 "$STATE"
-  run touch "$LOCKED"
   firewall
+  run touch "$LOCKED"
   echo
   echo "  Check from another device: SSH over the Dreamshift network works; ssh to the public address times out."
   echo "  If you get locked out: use your provider's console and run \`ufw allow 22/tcp\`."
