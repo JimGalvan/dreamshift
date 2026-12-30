@@ -56,6 +56,8 @@ MESH_SOCK=/run/taskdesk-mesh/tailscaled.sock
 mesh_node_ip4() { have tailscale && [ -S "$MESH_SOCK" ] && tailscale --socket="$MESH_SOCK" ip -4 2>/dev/null | head -1; }
 mesh_ssh_served() { have tailscale && [ -S "$MESH_SOCK" ] && [ -n "$(tailscale --socket="$MESH_SOCK" serve status --json 2>/dev/null | jq -r '.TCP["22"].TCPForward // empty' 2>/dev/null)" ]; }
 sshd_listening() { have ss && ss -Hltn 'sport = :22' 2>/dev/null | awk '{print $4}' | grep -Eq '^(0\.0\.0\.0|\*|\[::\]|127\.0\.0\.1|\[::1\]):22$'; }
+# Without the matches ufw's rules use (limit, LOG, hl), `ufw enable` drops replies on open connections and the server hangs.
+ufw_supported() { /usr/share/ufw/check-requirements -f </dev/null >/dev/null 2>&1; }
 has_ssh_keys() {
   local uid home shell
   while IFS=: read -r _ _ uid _ _ home shell; do
@@ -124,6 +126,7 @@ ssh_already_locked_down() {
 firewall() {
   [ "${FIREWALL:-1}" = 1 ] || { warn "firewall skipped (FIREWALL=0)"; return 0; }
   have ufw || { [ -n "${_APT_UPDATED:-}" ] || run "$APT_UPDATE"; apt_install ufw; }
+  dry || ufw_supported || { warn "firewall skipped: this kernel lacks iptables features ufw needs (/usr/share/ufw/check-requirements -f)"; return 0; }
   run ufw --force default deny incoming >/dev/null
   run ufw --force default allow outgoing >/dev/null
   run ufw --force default deny routed >/dev/null

@@ -92,6 +92,7 @@ keys_only() {
   [ -d /run/sshd ] || install -d -m 0755 /run/sshd 2>/dev/null || true
   [ "$(sshd -T -C user=root,host=localhost,addr=127.0.0.1,laddr=127.0.0.1,lport=22 2>/dev/null | sed -n 's/^passwordauthentication //p')" = no ]
 }
+ufw_active() { have ufw && LC_ALL=C ufw status 2>/dev/null | grep -q '^Status: active'; }
 hardened() { [ -f "$STATE_DIR/hardened" ] && echo 1 || echo 0; }
 revert_at() { cat "$STATE_DIR/revert-at" 2>/dev/null || echo 0; }
 
@@ -206,7 +207,9 @@ case "$ACTION" in
   apply | apply-close-ssh)
     "$HERE/harden.sh" || fail "harden.sh failed; nothing was closed (journalctl -u taskdesk-security)"
     touch "$STATE_DIR/hardened"
-    msg="Firewall on, automatic security updates on"
+    if ufw_active; then msg="Firewall on"
+    else msg="Firewall off: this kernel cannot run ufw, or FIREWALL=0 (journalctl -u taskdesk-security)"; fi
+    msg="$msg, automatic security updates on"
     if keys_only; then msg="$msg, SSH keys only"
     else msg="$msg; SSH still takes passwords: no account here has an SSH key, add yours to /root/.ssh/authorized_keys and harden the server again"; fi
     if [ "$ACTION" = apply-close-ssh ]; then
