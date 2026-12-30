@@ -230,6 +230,7 @@ case "$ACTION" in
           if locked; then
             msg="$msg; SSH already only over $net_label"
           else
+            ufw_active || fail "$msg; public SSH stays open: the firewall is off"
             private_way_in || fail "$msg; public SSH stays open: SSH over the Dreamshift network is not ready yet (run scripts/server/mesh.sh)"
             backup_firewall
             arm_revert || fail "$msg; public SSH stays open: the lock-out guard's timer did not start"

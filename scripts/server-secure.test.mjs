@@ -429,18 +429,19 @@ test('harden.sh skips unsupported ufw on apply but requires it to change SSH acc
   const firewallAndSshCommands = hardenSource.substring(firewallStart, applyStart);
 
   /**
-   * @param {{ mode?: 'apply' | 'lockdown' | 'undo', kernelSupportsUfw: boolean, firewallEnabled?: boolean }} options
+   * @param {{ mode?: 'apply' | 'lockdown' | 'undo', kernelSupportsUfw: boolean, firewallEnabled?: boolean, failingStep?: 'logging low' | '--force enable' | 'fail2ban' }} options
    * @returns {{ status: number | null, output: string, ufwCalls: string[], locked: boolean }}
    */
-  function runFirewall({ mode = 'apply', kernelSupportsUfw, firewallEnabled = true }) {
+  function runFirewall({ mode = 'apply', kernelSupportsUfw, firewallEnabled = true, failingStep }) {
     const fakeBinDir = fs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), 'td-ufw-kernel-'));
     const ufwCallsLog = nodePath.join(fakeBinDir, 'ufw-calls.log');
     const lockedFile = nodePath.join(fakeBinDir, 'locked-down');
 
     try {
-      fs.writeFileSync(nodePath.join(fakeBinDir, 'ufw'), `#!/bin/sh\necho "$*" >> '${ufwCallsLog}'\n`, { mode: EXECUTABLE_MODE });
+      fs.writeFileSync(nodePath.join(fakeBinDir, 'ufw'), `#!/bin/sh\necho "$*" >> '${ufwCallsLog}'\n[ "$*" != '${failingStep}' ]\n`, { mode: EXECUTABLE_MODE });
       const iptablesExitCode = kernelSupportsUfw ? 0 : 1;
       fs.writeFileSync(nodePath.join(fakeBinDir, 'iptables'), `#!/bin/sh\nexit ${iptablesExitCode}\n`, { mode: EXECUTABLE_MODE });
+      fs.writeFileSync(nodePath.join(fakeBinDir, 'fail2ban-server'), '#!/bin/sh\n', { mode: EXECUTABLE_MODE });
 
       if (mode === 'undo') fs.writeFileSync(lockedFile, '');
 
@@ -457,6 +458,7 @@ test('harden.sh skips unsupported ufw on apply but requires it to change SSH acc
         'mesh_ssh_served() { return 0; }',
         'sshd_listening() { return 0; }',
         'has_ssh_keys() { return 0; }',
+        'write_file() { return 1; }', // fail2ban's jail, the step after ufw
         firewallAndSshCommands,
         'firewall',
       ].join('\n');
@@ -467,7 +469,7 @@ test('harden.sh skips unsupported ufw on apply but requires it to change SSH acc
           PATH: `${fakeBinDir}:/usr/bin:/bin`,
           MODE: mode,
           FIREWALL: firewallEnabled ? '1' : '0',
-          FAIL2BAN: '0',
+          FAIL2BAN: failingStep === 'fail2ban' ? '1' : '0',
           SKIP_SYSTEMD: '1',
         },
         encoding: 'utf8',
@@ -524,6 +526,20 @@ test('harden.sh skips unsupported ufw on apply but requires it to change SSH acc
   assert.equal(undo.status, 0, undo.output);
   assert.equal(undo.locked, false);
   assert.ok(undo.ufwCalls.some((command) => command.startsWith('allow 22/tcp ')));
+
+  const failures = /** @type {const} */ ([
+    { mode: 'lockdown', failingStep: 'logging low', portChanged: false, locked: false },
+    { mode: 'undo', failingStep: 'logging low', portChanged: false, locked: true },
+    { mode: 'lockdown', failingStep: '--force enable', portChanged: true, locked: false },
+    { mode: 'undo', failingStep: '--force enable', portChanged: true, locked: true },
+    { mode: 'undo', failingStep: 'fail2ban', portChanged: true, locked: false },
+  ]);
+  for (const { mode, failingStep, portChanged, locked } of failures) {
+    const failed = runFirewall({ mode, kernelSupportsUfw: true, failingStep });
+    assert.equal(failed.status, 1, failed.output);
+    assert.equal(failed.ufwCalls.some((command) => command.includes('allow 22/tcp')), portChanged, `${mode} ${failingStep}`);
+    assert.equal(failed.locked, locked, `${mode} ${failingStep}`);
+  }
 });
 
 test('harden.sh ufw_supported: tries only the kernel features ufw\'s rules need', { skip: noBash }, async () => {
@@ -534,32 +550,34 @@ test('harden.sh ufw_supported: tries only the kernel features ufw\'s rules need'
   const ufwSection = hardenSource.slice(hardenSource.indexOf('# ---- ufw'), hardenSource.indexOf('# ---- lockdown'));
 
   /**
-   * Runs the real ufw_supported. The fake iptables and ip6tables keep the probe chain as a file and refuse rules that use `missing`.
-   * @param {{ missing?: string, ipv6Setting?: 'yes' | 'no', ipv6Usable?: boolean, rulesLoaded?: boolean, leftoverChain?: boolean, dryRun?: boolean }} options
+   * Runs the real ufw_supported. The fake iptables and ip6tables keep the probe chain as a file; `missingIn` refuses rules that use `missing`.
+   * @param {{ missing?: string, missingIn?: string, ipv6Setting?: 'yes' | 'no', kernelHasIpv6?: boolean, ip6tablesWorks?: boolean, rulesLoaded?: boolean, leftoverChain?: boolean, dryRun?: boolean }} options
    * @returns {{ supported: boolean, calls: string[], probedCommands: string[], chainLeft: boolean }}
    */
-  function probe({ missing = 'nothing', ipv6Setting = 'yes', ipv6Usable = true, rulesLoaded = false, leftoverChain = false, dryRun = false }) {
+  function probe({ missing = 'nothing', missingIn = '*', ipv6Setting = 'yes', kernelHasIpv6 = true, ip6tablesWorks = true, rulesLoaded = false, leftoverChain = false, dryRun = false }) {
     const fakeBinDir = fs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), 'td-ufw-probe-'));
     const callsLog = nodePath.join(fakeBinDir, 'calls.log');
     const ufwDefaults = nodePath.join(fakeBinDir, 'ufw-defaults');
+    const procIpv6 = nodePath.join(fakeBinDir, 'proc-ipv6');
     const commandNames = ['iptables', 'ip6tables'];
     const chainFiles = commandNames.map((commandName) => nodePath.join(fakeBinDir, `${commandName}.chain`));
 
     const fakeCommand = [
       '#!/bin/sh',
       `echo "\${0##*/} $*" >> '${callsLog}'`,
-      `case "$0" in */ip6tables) ${ipv6Usable} || exit 3 ;; esac`,
+      `case "$0" in */ip6tables) ${ip6tablesWorks} || exit 3 ;; esac`,
       'case "$2" in',
       `  -C) ${rulesLoaded} ;;`,
       '  -N) [ ! -e "$0.chain" ] && touch "$0.chain" ;;',
       '  -X) rm "$0.chain" ;;',
-      `  -A) case " $* " in *" ${missing} "*) exit 1 ;; esac ;;`,
+      `  -A) case "\${0##*/} $* " in ${missingIn}" "*" ${missing} "*) exit 1 ;; esac ;;`,
       'esac',
     ].join('\n');
 
     try {
       fs.writeFileSync(callsLog, '');
       fs.writeFileSync(ufwDefaults, `IPV6=${ipv6Setting}\n`);
+      if (kernelHasIpv6) fs.mkdirSync(procIpv6);
       for (const commandName of commandNames) {
         fs.writeFileSync(nodePath.join(fakeBinDir, commandName), fakeCommand, { mode: EXECUTABLE_MODE });
       }
@@ -570,7 +588,7 @@ test('harden.sh ufw_supported: tries only the kernel features ufw\'s rules need'
       const script = [
         'set -euo pipefail',
         '. "$1"',
-        ufwSection.replaceAll('/etc/default/ufw', ufwDefaults),
+        ufwSection.replaceAll('/etc/default/ufw', ufwDefaults).replaceAll('/proc/sys/net/ipv6', procIpv6),
         'ufw_supported',
       ].join('\n');
 
@@ -599,7 +617,8 @@ test('harden.sh ufw_supported: tries only the kernel features ufw\'s rules need'
     { options: {}, probedCommands: ['iptables', 'ip6tables'] },
     { options: { missing: 'recent' }, probedCommands: ['iptables', 'ip6tables'] },
     { options: { leftoverChain: true }, probedCommands: ['iptables', 'ip6tables'] },
-    { options: { ipv6Usable: false }, probedCommands: ['iptables'] },
+    { options: { kernelHasIpv6: false }, probedCommands: ['iptables', 'ip6tables'] },
+    { options: { kernelHasIpv6: false, ip6tablesWorks: false }, probedCommands: ['iptables'] },
     { options: { ipv6Setting: /** @type {const} */ ('no'), missing: 'hl' }, probedCommands: ['iptables'] },
     { options: { rulesLoaded: true, missing: 'limit' }, probedCommands: [] },
     { options: { dryRun: true, missing: 'limit' }, probedCommands: [] },
@@ -616,21 +635,31 @@ test('harden.sh ufw_supported: tries only the kernel features ufw\'s rules need'
     }
   }
 
-  for (const missing of ['conntrack', 'limit', 'LOG', 'REJECT', 'addrtype', 'hl', 'rt']) {
-    const result = probe({ missing });
-    assert.equal(result.supported, false, missing);
-    assert.equal(result.chainLeft, false, missing);
+  const sharedFeatures = ['conntrack', 'limit', 'udp', 'LOG', 'REJECT'];
+  const neededFeatures = {
+    iptables: [...sharedFeatures, 'addrtype', 'icmp'],
+    ip6tables: [...sharedFeatures, 'rt', 'icmpv6', 'hl'],
+  };
+  for (const [missingIn, features] of Object.entries(neededFeatures)) {
+    for (const missing of features) {
+      const result = probe({ missing, missingIn });
+      assert.equal(result.supported, false, `${missingIn} ${missing}`);
+      assert.equal(result.chainLeft, false, `${missingIn} ${missing}`);
+    }
   }
+
+  const brokenIp6tables = probe({ ip6tablesWorks: false });
+  assert.equal(brokenIp6tables.supported, false);
 });
 
 test('secure.sh apply reports UFW, fail2ban and closed SSH only as they are', { skip: noBash }, async () => {
-  const { execFileSync } = await import('node:child_process');
+  const { spawnSync } = await import('node:child_process');
 
   /**
-   * @param {{ firewall: boolean, fail2ban: boolean, lockedMarker?: boolean }} services
-   * @returns {{ firewall: boolean, fail2ban: boolean, ssh: string, message: string }}
+   * @param {{ firewall: boolean, fail2ban: boolean, lockedMarker?: boolean, closeSsh?: boolean }} services
+   * @returns {{ state: string, firewall: boolean, fail2ban: boolean, ssh: string, message: string }}
    */
-  function applyWithServices({ firewall, fail2ban, lockedMarker = false }) {
+  function applyWithServices({ firewall, fail2ban, lockedMarker = false, closeSsh = false }) {
     const ufwStatus = firewall ? 'active' : 'inactive';
     const fail2banStatus = fail2ban ? 'echo active' : 'echo inactive; exit 3';
     const scriptsDir = scriptsCopy('td-secure-ufw-');
@@ -655,8 +684,11 @@ test('secure.sh apply reports UFW, fail2ban and closed SSH only as they are', { 
       }
 
       const secureScript = nodePath.join(scriptsDir, 'secure.sh');
-      const applyCommand = `PATH='${scriptsDir}:/usr/bin:/bin:${process.env.PATH}'; bash -s apply < '${secureScript}'`;
-      execFileSync('bash', ['--norc', '-c', applyCommand], {
+      const networkFile = nodePath.join(scriptsDir, 'network');
+      fs.writeFileSync(networkFile, closeSsh ? 'mesh' : 'none');
+      fs.writeFileSync(secureScript, fs.readFileSync(secureScript, 'utf8').replaceAll('/etc/taskdesk/network', networkFile));
+      const applyCommand = `PATH='${scriptsDir}:/usr/bin:/bin:${process.env.PATH}'; bash -s ${closeSsh ? 'apply-close-ssh' : 'apply'} < '${secureScript}'`;
+      spawnSync('bash', ['--norc', '-c', applyCommand], {
         cwd: scriptsDir,
         env: {
           ...process.env,
@@ -678,10 +710,12 @@ test('secure.sh apply reports UFW, fail2ban and closed SSH only as they are', { 
     { services: { firewall: false, fail2ban: true }, ssh: 'public', message: /^Firewall off.*SSH public \(fail2ban on\)$/ },
     { services: { firewall: true, fail2ban: false, lockedMarker: true }, ssh: 'private', message: /^Firewall on.*public SSH closed$/ },
     { services: { firewall: false, fail2ban: false, lockedMarker: true }, ssh: 'public', message: /^Firewall off.*SSH public \(fail2ban off\)$/ },
+    { services: { firewall: false, fail2ban: true, closeSsh: true }, ssh: 'public', message: /public SSH stays open: the firewall is off$/ },
   ];
 
   for (const { services, ssh, message } of cases) {
     const status = applyWithServices(services);
+    assert.equal(status.state, services.closeSsh ? 'failed' : 'done');
     assert.equal(status.firewall, services.firewall);
     assert.equal(status.fail2ban, services.fail2ban);
     assert.equal(status.ssh, ssh);

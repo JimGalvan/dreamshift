@@ -138,9 +138,10 @@ ufw_rules_loaded() {
   iptables -w -C ufw-before-input -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT >/dev/null 2>&1
 }
 
-# The same condition as in ufw-init, which skips its IPv6 rules otherwise.
-ufw_loads_ipv6_rules() {
-  grep -Eq "^IPV6=[\"']?(yes|YES)" /etc/default/ufw 2>/dev/null && ip6tables -w -L INPUT -n >/dev/null 2>&1
+# With IPV6=yes the ufw command runs ip6tables when the kernel has IPv6, and ufw-init when ip6tables works.
+ufw_uses_ipv6() {
+  grep -Eq "^IPV6=[\"']?(yes|YES)" /etc/default/ufw 2>/dev/null || return 1
+  [ -d /proc/sys/net/ipv6 ] || ip6tables -w -L INPUT -n >/dev/null 2>&1
 }
 
 remove_probe_chain() {
@@ -192,7 +193,7 @@ kernel_supports_ufw() {
 
   kernel_accepts_rules iptables "${shared_rules[@]}" "${ipv4_rules[@]}" || return 1
 
-  if ufw_loads_ipv6_rules; then
+  if ufw_uses_ipv6; then
     kernel_accepts_rules ip6tables "${shared_rules[@]}" "${ipv6_rules[@]}" || return 1
   fi
 }
@@ -239,6 +240,7 @@ firewall() {
       open="$open, $signin/tcp (sign-ins)"
     fi
   fi
+  run ufw logging low >/dev/null
   if locked_down; then
     run ufw delete allow 22/tcp >/dev/null 2>&1 || true
     ok "public SSH stays closed (lockdown done)"
@@ -246,8 +248,11 @@ firewall() {
     run ufw allow 22/tcp comment 'public ssh until harden.sh --lockdown' >/dev/null
     info "public SSH (22) open until harden.sh --lockdown"
   fi
-  run ufw logging low >/dev/null
   run ufw --force enable >/dev/null
+  case "$MODE" in # now, so a later step that fails can't leave the marker wrong
+    lockdown) run touch "$LOCKED" ;;
+    undo) run rm -f "$LOCKED" ;;
+  esac
   ufw_clear_shadow_reject
   locked_down || open="22/tcp${open:+, $open}"
   ok "ufw: deny inbound, allow ${open:-nothing}"
@@ -283,7 +288,6 @@ EOF
 if [ "$MODE" = undo ]; then
   step "Open public SSH again"
   firewall
-  run rm -f "$LOCKED"
   exit 0
 fi
 
@@ -305,7 +309,6 @@ if [ "$MODE" = lockdown ]; then
   fi
   run install -d -m 0700 "$STATE"
   firewall
-  run touch "$LOCKED"
   echo
   echo "  Check from another device: SSH over the Dreamshift network works; ssh to the public address times out."
   echo "  If you get locked out: use your provider's console and run \`ufw allow 22/tcp\`."
