@@ -11,6 +11,7 @@ import { parseSecurity } from '../server/serversecurity.ts';
 
 // The bash cases run the Linux scripts for real: skipped on Windows (CI and the servers are Linux and macOS).
 const noBash = process.platform === 'win32' ? 'the server scripts run only on Linux' : false;
+const EXECUTABLE_MODE = 0o755;
 
 const SS = `tcp   LISTEN 0      4096         0.0.0.0:22         0.0.0.0:*    users:(("sshd",pid=812,fd=3))
 tcp   LISTEN 0      4096            [::]:22            [::]:*    users:(("sshd",pid=812,fd=4))
@@ -200,6 +201,20 @@ function scriptsCopy(prefix) {
   return dir;
 }
 
+/**
+ * The source of one shell function in a script, from `name() {` to its closing `}`.
+ * @param {string} scriptSource
+ * @param {string} functionName
+ * @returns {string}
+ */
+function shellFunction(scriptSource, functionName) {
+  const multiLineFunction = `^${functionName}\\(\\) \\{[\\s\\S]*?^\\}$`;
+  const oneLineFunction = `^${functionName}\\(\\) \\{.*\\}$`;
+  const match = new RegExp(`${multiLineFunction}|${oneLineFunction}`, 'm').exec(scriptSource);
+  assert.ok(match, `${functionName}() not found`);
+  return match[0];
+}
+
 // Without any SSH key harden.sh leaves passwords on (Dreamshift network). The real secure.sh and secure.mjs in a temp
 // folder; harden.sh and the system's commands are stand-ins.
 test('secure.sh apply: with SSH passwords still on, the app is not told "keys only"', { skip: noBash }, async () => {
@@ -335,12 +350,7 @@ test('harden.sh ssh_already_locked_down: keeps public 22/tcp closed only when uf
   const { execFileSync } = await import('node:child_process');
   const fsMod = await import('node:fs');
   const harden = fsMod.readFileSync(new URL('./server/harden.sh', import.meta.url), 'utf8');
-  const fn = (src, name) => {
-    const m = new RegExp(`^${name}\\(\\) \\{[\\s\\S]*?^\\}$|^${name}\\(\\) \\{.*\\}$`, 'm').exec(src);
-    assert.ok(m, name);
-    return m[0];
-  };
-  const extracted = fn(harden, 'ssh_already_locked_down');
+  const extracted = shellFunction(harden, 'ssh_already_locked_down');
   const check = ({ ufwOut, pubIf = 'ens3', sshd = true, keys = true, meshReady = false }) => {
     const script = [
       'have() { return 0; }',
@@ -397,57 +407,118 @@ test('the server\'s own Dreamshift network node is named so, not "tailscaled" al
   assert.equal(row.what, 'Dreamshift network (tailscaled)');
 });
 
-
-// A kernel without the iptables matches ufw's rules use: turning ufw on would cut every open connection.
+// A kernel without the iptables matches ufw's rules use (limit, LOG, hl): turning ufw on would cut every open connection.
 test('harden.sh firewall(): ufw untouched when the kernel cannot run it', { skip: noBash }, async () => {
   const { spawnSync } = await import('node:child_process');
-  const harden = fs.readFileSync(new URL('./server/harden.sh', import.meta.url), 'utf8');
-  const fn = (name) => new RegExp(`^${name}\\(\\) \\{[\\s\\S]*?^\\}$|^${name}\\(\\) \\{.*\\}$`, 'm').exec(harden)?.[0] ?? '';
-  const firewall = (supported) => {
-    const dir = fs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), 'td-ufw-kernel-'));
+
+  const hardenSource = fs.readFileSync(new URL('./server/harden.sh', import.meta.url), 'utf8');
+  const libPath = fileURLToPath(new URL('./server/lib.sh', import.meta.url));
+
+  /**
+   * Runs harden.sh's firewall() with ufw_supported stubbed and a fake ufw that logs its arguments.
+   * @param {{ kernelSupportsUfw: boolean }} options
+   * @returns {{ output: string, ufwCalls: string[] }}
+   */
+  function runFirewall({ kernelSupportsUfw }) {
+    const fakeBinDir = fs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), 'td-ufw-kernel-'));
+    const ufwCallsLog = nodePath.join(fakeBinDir, 'ufw-calls.log');
+
     try {
-      const calls = nodePath.join(dir, 'calls');
-      fs.writeFileSync(nodePath.join(dir, 'ufw'), `#!/bin/sh\necho "$*" >> '${calls}'\n`, { mode: 0o755 });
-      fs.writeFileSync(nodePath.join(dir, 'iptables'), '#!/bin/sh\n', { mode: 0o755 });
+      fs.writeFileSync(nodePath.join(fakeBinDir, 'ufw'), `#!/bin/sh\necho "$*" >> '${ufwCallsLog}'\n`, { mode: EXECUTABLE_MODE });
+      fs.writeFileSync(nodePath.join(fakeBinDir, 'iptables'), '#!/bin/sh\n', { mode: EXECUTABLE_MODE });
+
+      const ufwSupportedResult = kernelSupportsUfw ? 'true' : 'false';
       const script = [
-        `. '${fileURLToPath(new URL('./server/lib.sh', import.meta.url))}'`,
-        `ufw_supported() { return ${supported ? 0 : 1}; }`,
+        `. '${libPath}'`,
+        `ufw_supported() { ${ufwSupportedResult}; }`,
         'mesh_up() { return 1; }',
         'locked_down() { return 1; }',
-        fn('firewall'),
+        shellFunction(hardenSource, 'firewall'),
         'FAIL2BAN=0 firewall',
       ].join('\n');
-      const res = spawnSync('bash', ['--norc', '-c', script], { env: { PATH: `${dir}:/usr/bin:/bin`, SKIP_SYSTEMD: '1' }, encoding: 'utf8' });
-      assert.equal(res.status, 0, res.stderr);
-      return { out: res.stdout, ufw: fs.existsSync(calls) ? fs.readFileSync(calls, 'utf8').trim().split('\n') : [] };
+
+      const result = spawnSync('bash', ['--norc', '-c', script], {
+        env: {
+          PATH: `${fakeBinDir}:/usr/bin:/bin`,
+          SKIP_SYSTEMD: '1',
+        },
+        encoding: 'utf8',
+      });
+      assert.equal(result.status, 0, result.stderr);
+
+      let ufwCalls = [];
+      if (fs.existsSync(ufwCallsLog)) {
+        ufwCalls = fs.readFileSync(ufwCallsLog, 'utf8').trim().split('\n');
+      }
+
+      return { output: result.stdout, ufwCalls };
     } finally {
-      fs.rmSync(dir, { recursive: true, force: true });
+      fs.rmSync(fakeBinDir, { recursive: true, force: true });
     }
-  };
-  const unsupported = firewall(false);
-  assert.deepEqual(unsupported.ufw, []);
-  assert.match(unsupported.out, /firewall skipped/);
-  assert.ok(firewall(true).ufw.includes('--force enable'));
-  assert.match(fn('ufw_supported'), /check-requirements -f <\/dev\/null/);
+  }
+
+  const unsupportedKernel = runFirewall({ kernelSupportsUfw: false });
+  const supportedKernel = runFirewall({ kernelSupportsUfw: true });
+
+  assert.deepEqual(unsupportedKernel.ufwCalls, []);
+  assert.match(unsupportedKernel.output, /firewall skipped/);
+
+  assert.ok(supportedKernel.ufwCalls.includes('--force enable'));
+
+  const ufwSupported = shellFunction(hardenSource, 'ufw_supported');
+  assert.match(ufwSupported, /check-requirements -f <\/dev\/null/);
 });
 
 test('secure.sh apply: the app is told "Firewall on" only while ufw is active', { skip: noBash }, async () => {
   const { execFileSync } = await import('node:child_process');
-  const apply = (ufwStatus) => {
-    const dir = scriptsCopy('td-secure-ufw-');
+
+  /**
+   * Runs `secure.sh apply` with fake system commands; the fake ufw reports the given status.
+   * @param {'active' | 'inactive'} ufwStatus
+   * @returns {{ firewall: boolean, message: string }} the status.json that secure.sh writes for the app
+   */
+  function applyWithUfwStatus(ufwStatus) {
+    const scriptsDir = scriptsCopy('td-secure-ufw-');
+    const copyRoot = nodePath.resolve(scriptsDir, '..', '..');
+
     try {
-      const fakes = { 'harden.sh': 'exit 0', id: 'echo 0', sshd: 'echo passwordauthentication no', ss: 'echo LISTEN', ufw: `echo "Status: ${ufwStatus}"`, tailscale: 'exit 1' };
-      for (const [name, body] of Object.entries(fakes)) fs.writeFileSync(nodePath.join(dir, name), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
-      execFileSync('bash', ['--norc', '-c', `PATH='${dir}:/usr/bin:/bin:${process.env.PATH}'; bash -s apply < '${nodePath.join(dir, 'secure.sh')}'`], { cwd: dir, env: { ...process.env, TASKDESK_SECURITY_DIR: dir }, stdio: 'ignore' });
-      return JSON.parse(fs.readFileSync(nodePath.join(dir, 'status.json'), 'utf8'));
+      const fakeCommands = {
+        'harden.sh': 'exit 0',
+        id: 'echo 0',
+        sshd: 'echo passwordauthentication no',
+        ss: 'echo LISTEN',
+        ufw: `echo "Status: ${ufwStatus}"`,
+        tailscale: 'exit 1',
+      };
+      for (const commandName of Object.keys(fakeCommands)) {
+        const commandBody = fakeCommands[commandName];
+        fs.writeFileSync(nodePath.join(scriptsDir, commandName), `#!/bin/sh\n${commandBody}\n`, { mode: EXECUTABLE_MODE });
+      }
+
+      const secureScript = nodePath.join(scriptsDir, 'secure.sh');
+      const applyCommand = `PATH='${scriptsDir}:/usr/bin:/bin:${process.env.PATH}'; bash -s apply < '${secureScript}'`;
+      execFileSync('bash', ['--norc', '-c', applyCommand], {
+        cwd: scriptsDir,
+        env: {
+          ...process.env,
+          TASKDESK_SECURITY_DIR: scriptsDir,
+        },
+        stdio: 'ignore',
+      });
+
+      const statusFile = nodePath.join(scriptsDir, 'status.json');
+      return JSON.parse(fs.readFileSync(statusFile, 'utf8'));
     } finally {
-      fs.rmSync(nodePath.resolve(dir, '..', '..'), { recursive: true, force: true });
+      fs.rmSync(copyRoot, { recursive: true, force: true });
     }
-  };
-  const active = apply('active');
-  assert.equal(active.firewall, true);
-  assert.match(active.message, /^Firewall on/);
-  const inactive = apply('inactive');
-  assert.equal(inactive.firewall, false);
-  assert.match(inactive.message, /^Firewall off/);
+  }
+
+  const withUfwActive = applyWithUfwStatus('active');
+  const withUfwInactive = applyWithUfwStatus('inactive');
+
+  assert.equal(withUfwActive.firewall, true);
+  assert.match(withUfwActive.message, /^Firewall on/);
+
+  assert.equal(withUfwInactive.firewall, false);
+  assert.match(withUfwInactive.message, /^Firewall off/);
 });
