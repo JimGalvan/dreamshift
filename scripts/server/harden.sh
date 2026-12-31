@@ -240,7 +240,7 @@ firewall() {
       open="$open, $signin/tcp (sign-ins)"
     fi
   fi
-  run ufw logging low >/dev/null
+  run ufw logging low >/dev/null || warn "ufw logging not set" # must never stop public SSH from opening again
   if locked_down; then
     run ufw delete allow 22/tcp >/dev/null 2>&1 || true
     ok "public SSH stays closed (lockdown done)"

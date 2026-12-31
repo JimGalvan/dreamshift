@@ -528,16 +528,16 @@ test('harden.sh skips unsupported ufw on apply but requires it to change SSH acc
   assert.ok(undo.ufwCalls.some((command) => command.startsWith('allow 22/tcp ')));
 
   const failures = /** @type {const} */ ([
-    { mode: 'lockdown', failingStep: 'logging low', portChanged: false, locked: false },
-    { mode: 'undo', failingStep: 'logging low', portChanged: false, locked: true },
-    { mode: 'lockdown', failingStep: '--force enable', portChanged: true, locked: false },
-    { mode: 'undo', failingStep: '--force enable', portChanged: true, locked: true },
-    { mode: 'undo', failingStep: 'fail2ban', portChanged: true, locked: false },
+    { mode: 'lockdown', failingStep: 'logging low', status: 0, locked: true },
+    { mode: 'undo', failingStep: 'logging low', status: 0, locked: false },
+    { mode: 'lockdown', failingStep: '--force enable', status: 1, locked: false },
+    { mode: 'undo', failingStep: '--force enable', status: 1, locked: true },
+    { mode: 'undo', failingStep: 'fail2ban', status: 1, locked: false },
   ]);
-  for (const { mode, failingStep, portChanged, locked } of failures) {
+  for (const { mode, failingStep, status, locked } of failures) {
     const failed = runFirewall({ mode, kernelSupportsUfw: true, failingStep });
-    assert.equal(failed.status, 1, failed.output);
-    assert.equal(failed.ufwCalls.some((command) => command.includes('allow 22/tcp')), portChanged, `${mode} ${failingStep}`);
+    assert.equal(failed.status, status, `${mode} ${failingStep}: ${failed.output}`);
+    assert.ok(failed.ufwCalls.some((command) => command.includes('allow 22/tcp')), `${mode} ${failingStep}`);
     assert.equal(failed.locked, locked, `${mode} ${failingStep}`);
   }
 });
