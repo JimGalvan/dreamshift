@@ -187,3 +187,15 @@ test('remote Slack results keep the Inbox attachment filter', async () => {
     assert.deepEqual(body.remote.filter((h: { source: string }) => h.source === src.id).map((h: { ext: string }) => h.ext), [expected]);
   }
 });
+
+test('search: a query over 500 characters answers under the query as asked, and searches its first 500', async () => {
+  const searchedQuery = 'a'.repeat(500);
+  const askedQuery = searchedQuery + 'b';
+  await api('POST', '/api/inbox/sources', { channel: 'email', account: 'me@example.com', connector: 'google-demo' });
+  asked.length = 0;
+
+  const { body } = await api('GET', '/api/inbox/search?q=' + encodeURIComponent(askedQuery));
+
+  assert.equal(body.q, askedQuery, 'the page matches the answer to its query by q');
+  assert.ok(asked.some((a) => new URL(a, 'https://gmail.example').searchParams.get('q') === searchedQuery));
+});

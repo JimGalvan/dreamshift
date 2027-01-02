@@ -176,7 +176,9 @@ export type RemoteHit = { source: string; ext: string; subject: string; from: st
  *  message), and each Gmail and Slack channel's own search of the whole mailbox; a hit the Inbox has names its thread
  *  (`known`), so the page shows it once. Read only. */
 export async function search(person: string | null, q: string): Promise<{ q: string; local: string[]; remote: RemoteHit[]; errors: { source: string; error: string }[] }> {
-  q = q.trim().slice(0, 500);
+  // The page matches the answer to its query by `q`: answer with the query as asked, also when only its start is searched.
+  const askedQuery = q.trim();
+  q = clip(askedQuery, 500);
   const d = readInbox(person);
   if (!q) return { q, local: [], remote: [], errors: [] };
   const parsed = parseSearch(q);
@@ -213,7 +215,7 @@ export async function search(person: string | null, q: string): Promise<{ q: str
   )
     .flat()
     .sort((a, b) => b.at - a.at);
-  return { q, local, remote, errors };
+  return { q: askedQuery, local, remote, errors };
 }
 
 /** A search result the person opens: the thread the Inbox has, else (Gmail, Slack) the thread read whole and added. It was
